@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  approvePost, loadCmsWorkspace, previewAuthorization, previewProfileRatification, previewReleaseApproval,
+  approvePost, createArtifactVersion, loadCmsWorkspace, previewAuthorization, previewProfileRatification, previewReleaseApproval,
   listRejections, proposeBlogModel, publishPost, ratifyProfile, readRelease, rejectPost, saveBlogPost, verifyReleaseProof,
 } from '../../src/domains/cms/cms.js';
 import { authorizationSubjectDigest, payloadDigest, type Actor, type ReleaseProof } from '../../src/domains/cms/domain.js';
@@ -347,4 +347,36 @@ test('rejection is refused once the version is released, and stored rejections t
   const unconfigured = { ...structuredClone(workspace.rejections[0]!), artifactVersion: 2, payloadDigest: (await previewReleaseApproval(post, 2, root)).payloadDigest, authorizationSubjectDigest: (await previewReleaseApproval(post, 2, root)).authorizationSubjectDigest, rejectedBy: writer };
   await writeWorkspace({ ...workspace, rejections: [...workspace.rejections, unconfigured] }, root);
   await assert.rejects(() => readRelease(post, 'public', root), /stored release rejection names an actor who is not a configured approval authority/);
+}));
+
+test('overlapping reviews preserve both decisions in the published proof', () => temporaryWorkspace(async root => {
+  await drafted(root);
+  const { confirmation } = await previewReleaseApproval(post, 1, root);
+  const [approval, rejection] = await Promise.all([
+    approvePost({ artifactId: post, artifactVersion: 1, approvedBy: editor, confirmation }, root),
+    rejectPost({ artifactId: post, artifactVersion: 1, rejectedBy: reviewer, reason: 'Check the dates.' }, root),
+  ]);
+  await published(root, 1);
+  const proof = await readRelease(post, 'public', root);
+  assert.deepEqual(proof.approvals, [approval]);
+  assert.deepEqual(proof.rejections, [rejection]);
+}));
+
+test('a blog save and a generic create share the same version check', () => temporaryWorkspace(async root => {
+  await drafted(root);
+  const content = { 'es-MX': mexicoContent, 'en-US': { headline: 'Autumn', body: 'Migration.' } };
+  const payload = { author: 'Staff', audience: 'public' as const, date: '2026-09-04T09:30:00Z', content };
+  const results = await Promise.allSettled([
+    saveBlogPost({ ...payload, artifactId: post, expectedVersion: 2, authoredBy: writer }, root),
+    createArtifactVersion({ profileId: 'blog-post', artifactId: post, artifactVersion: 3,
+      payload: { ...payload, author: 'Editors' }, authoredBy: writer }, root),
+  ]);
+  const saved = results.filter(result => result.status === 'fulfilled');
+  const refused = results.filter(result => result.status === 'rejected');
+  assert.equal(saved.length, 1);
+  assert.equal(refused.length, 1);
+  assert.match(refused[0]!.reason.message, /stale blog draft|already exists/);
+  const versions = (await loadCmsWorkspace(root)).artifacts.filter(item => item.artifactId === post);
+  assert.equal(versions.length, 3);
+  assert.deepEqual(versions[2], saved[0]!.value);
 }));

@@ -71,5 +71,5 @@ Press Ctrl+C in the server terminal to stop the demo. Restarting keeps your data
 | The port is already in use. | Stop the other process or set a different `GAP_MCP_PORT`. |
 | No tools appear in the client. | Check that the server is still running, use the exact printed address, and select Streamable HTTP. |
 | A request is refused with 403. | The client's Host header doesn't match the server's. Connect through `localhost` or `127.0.0.1` (or `[::1]` if you set `GAP_MCP_HOST=::1`), on the printed port. |
-| A save is refused because of a lock. | The walkthroughs' save actions refuse overlapping writes with a lock directory beside the workspace file, such as `workspace.json.bug-lock`. A crash can leave one behind: stop the server and check the workspace before removing it. Run one server process at a time. |
+| A save is refused because of a lock. | The CMS waits up to five seconds for `workspace.json.cms-lock`. Other demos can refuse overlapping writes immediately. Retry after the other write finishes. If a crash left a lock directory beside the workspace file, stop the server and check the workspace before removing the lock. Run one server process at a time. |
 | You want a clean run without losing your data. | Point `GAP_WORKSPACE` at a new directory instead of resetting. |
