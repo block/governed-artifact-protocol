@@ -1,23 +1,13 @@
 import { createHash } from 'node:crypto';
-import { mkdir, rm } from 'node:fs/promises';
 import {
   BLOG_PROFILE_ID, LOCALE_TAG_PATTERN, PROFILE_AUTHORITY_AUDIENCE, RENDERED_ARTICLE_PROFILE_ID, type Actor, type ArticlePayload, type Audience, type CmsWorkspace,
   type ExternalDependencyPin, type GalleryPayload, type GovernedDependencyPin, type BlogPostContent, type BlogPostPayload, type JsonValue, type PayloadContract, type RenderedArtifactPayload,
   type ProfilePin, type ProfileProposal, type ProfileRevision, type ReleaseApproval, type ReleaseAuthorization, type ReleaseProof, type ReleaseRejection, authorizationSubjectDigest, exactPin,
   payloadAudience, payloadDigest, profileDigest, samePin, validatePayload, validatePayloadContract, validateDependencySet, validateReason, withOptionalReason,
  canonicalJson } from './domain.js';
-import { initializeWorkspace, readWorkspace, workspacePath, writeWorkspace } from './workspace.js';
+import { loadCmsWorkspace, updateWorkspace } from './workspace.js';
+export { loadCmsWorkspace } from './workspace.js';
 
-function isCmsWorkspace(value: Record<string, unknown>): value is unknown & CmsWorkspace {
-  return value.workspaceFormat === 'local-reference-v1' && value.application === 'cms' &&
-    Array.isArray(value.profileProposals) && Array.isArray(value.profileRatificationAuthorities) && Array.isArray(value.profiles) &&
-    Array.isArray(value.releaseAuthorityPolicies) && Array.isArray(value.releaseApprovalAuthorities) && Array.isArray(value.artifacts) &&
-    Array.isArray(value.approvals) && Array.isArray(value.authorizations) && Array.isArray(value.releases) && Array.isArray(value.rejections);
-}
-export async function loadCmsWorkspace(root?: string): Promise<CmsWorkspace> {
-  await initializeWorkspace(root); const value = await readWorkspace(root);
-  if (!isCmsWorkspace(value)) throw new Error('workspace does not match the GAP CMS format'); return value;
-}
 function validActor(actor: Actor, label: string) {
   if (!actor.actorId || !['agent', 'human'].includes(actor.actorKind)) throw new Error(`${label} must be a well-formed actor`);
 }
@@ -38,10 +28,12 @@ function findProposal(workspace: CmsWorkspace, profileId: string, revision: numb
   validatePayloadContract(matches[0]!.payloadContract); return matches[0]!;
 }
 export async function proposeProfile(input: { profileId: string; revision: number; payloadContract: PayloadContract; proposedBy: Actor }, root?: string) {
+  return updateWorkspace(root, workspace => addProposal(workspace, input));
+}
+function addProposal(workspace: CmsWorkspace, input: Parameters<typeof proposeProfile>[0]) {
   if (!input.profileId) throw new Error('profileId must be non-empty');
   if (!Number.isSafeInteger(input.revision) || input.revision <= 0) throw new Error('profile revision must be a positive integer');
   validActor(input.proposedBy, 'proposedBy'); validatePayloadContract(input.payloadContract);
-  const workspace = await loadCmsWorkspace(root);
   if (workspace.profileProposals.some((item) => item.profileId === input.profileId && item.revision === input.revision)) throw new Error(`immutable profile proposal already exists: ${input.profileId} revision ${input.revision}; inspect it with get_profile_proposal and ratify it, or choose a different profileId`);
   if (workspace.profiles.some((item) => item.profileId === input.profileId && item.revision === input.revision)) throw new Error(`immutable profile revision already exists: ${input.profileId} revision ${input.revision}; propose the next revision instead`);
   const highest = Math.max(0, ...workspace.profiles.filter((item) => item.profileId === input.profileId).map((item) => item.revision));
@@ -52,7 +44,8 @@ export async function proposeProfile(input: { profileId: string; revision: numbe
   if (pending) throw new Error(`profile ${input.profileId} already has immutable unratified proposal revision ${pending.revision}; inspect and ratify it before proposing revision ${pending.revision + 1}, or use a different profileId`);
   if (input.revision !== highest + 1) throw new Error(`profile proposal must use next revision ${highest + 1}`);
   const proposal = structuredClone(input);
-  await writeWorkspace({ ...workspace, profileProposals: [...workspace.profileProposals, proposal] }, root); return proposal;
+  workspace.profileProposals.push(proposal);
+  return proposal;
 }
 export async function listProfileProposals(root?: string) {
   return (await loadCmsWorkspace(root)).profileProposals.map((proposal) => structuredClone(proposal)).sort((a, b) => a.profileId.localeCompare(b.profileId) || a.revision - b.revision);
@@ -65,38 +58,49 @@ function localReleasePolicies(profile: ProfilePin) {
   ];
 }
 export async function previewProfileRatification(profileId: string, revision: number, root?: string) {
-  const proposal = findProposal(await loadCmsWorkspace(root), profileId, revision); const subjectDigest = profileDigest(proposal);
+  return ratificationPreview(await loadCmsWorkspace(root), profileId, revision);
+}
+function ratificationPreview(workspace: CmsWorkspace, profileId: string, revision: number) {
+  const proposal = findProposal(workspace, profileId, revision); const subjectDigest = profileDigest(proposal);
   return { proposal, subjectDigest, authorityAudience: PROFILE_AUTHORITY_AUDIENCE, releaseAuthorityPolicies: localReleasePolicies({ profileId, revision, digest: subjectDigest }), confirmation: `RATIFY ${profileId} revision ${revision} ${subjectDigest}` };
 }
 export async function ratifyProfile(input: { profileId: string; revision: number; ratifiedBy: Actor; confirmation: string; ratifiedAt?: string; reason?: string }, root?: string) {
-  validActor(input.ratifiedBy, 'ratifiedBy'); if (input.ratifiedBy.actorKind !== 'human') throw new Error('this local CMS policy requires profile ratification to be attributed to a human');
-  if (input.reason !== undefined) validateReason(input.reason, 'ratification reason');
-  const preview = await previewProfileRatification(input.profileId, input.revision, root);
-  if (input.confirmation !== preview.confirmation) throw new Error('ratification confirmation does not exactly match preview');
-  const workspace = await loadCmsWorkspace(root);
-  const configured = workspace.profileRatificationAuthorities.some((item) => item.audience === PROFILE_AUTHORITY_AUDIENCE && item.authority.actorKind === 'human' && (item.authority.actorId === '*' || item.authority.actorId === input.ratifiedBy.actorId));
-  if (!configured) throw new Error(`actor is not configured to ratify profiles for audience ${PROFILE_AUTHORITY_AUDIENCE}`);
-  if (workspace.profiles.some((item) => item.profileId === input.profileId && item.revision === input.revision)) throw new Error(`profile revision already ratified: ${input.profileId} revision ${input.revision}`);
-  // Ratification takes the next number, one above the highest ratified revision (draft, step 2), so ratified revisions run 1, 2, 3 with none skipped.
-  const next = 1 + Math.max(0, ...workspace.profiles.filter((item) => item.profileId === input.profileId).map((item) => item.revision));
-  if (input.revision !== next) throw new Error(`profile ${input.profileId} can ratify only its next revision ${next}, not revision ${input.revision}; propose the change again as revision ${next}`);
-  // The reason is attributed text beside the actor; ratification is outside the profile digest, so it changes no pin.
-  const revision: ProfileRevision = { profileId: preview.proposal.profileId, revision: preview.proposal.revision, payloadContract: structuredClone(preview.proposal.payloadContract), digest: preview.subjectDigest, ratification: { ratifiedAt: input.ratifiedAt ?? new Date().toISOString(), actorId: input.ratifiedBy.actorId, actorKind: 'human', ...(input.reason !== undefined ? { reason: input.reason } : {}) } };
-  const policies = localReleasePolicies(exactPin(revision));
-  await writeWorkspace({ ...workspace, profiles: [...workspace.profiles, revision], releaseAuthorityPolicies: [...workspace.releaseAuthorityPolicies, ...policies] }, root);
-  return { profile: revision, releaseAuthorityPolicies: policies };
+  return updateWorkspace(root, workspace => {
+    validActor(input.ratifiedBy, 'ratifiedBy'); if (input.ratifiedBy.actorKind !== 'human') throw new Error('this local CMS policy requires profile ratification to be attributed to a human');
+    if (input.reason !== undefined) validateReason(input.reason, 'ratification reason');
+    const preview = ratificationPreview(workspace, input.profileId, input.revision);
+    if (input.confirmation !== preview.confirmation) throw new Error('ratification confirmation does not exactly match preview');
+    const configured = workspace.profileRatificationAuthorities.some((item) => item.audience === PROFILE_AUTHORITY_AUDIENCE && item.authority.actorKind === 'human' && (item.authority.actorId === '*' || item.authority.actorId === input.ratifiedBy.actorId));
+    if (!configured) throw new Error(`actor is not configured to ratify profiles for audience ${PROFILE_AUTHORITY_AUDIENCE}`);
+    if (workspace.profiles.some((item) => item.profileId === input.profileId && item.revision === input.revision)) throw new Error(`profile revision already ratified: ${input.profileId} revision ${input.revision}`);
+    // Ratification takes the next number, one above the highest ratified revision (draft, step 2), so ratified revisions run 1, 2, 3 with none skipped.
+    const next = 1 + Math.max(0, ...workspace.profiles.filter((item) => item.profileId === input.profileId).map((item) => item.revision));
+    if (input.revision !== next) throw new Error(`profile ${input.profileId} can ratify only its next revision ${next}, not revision ${input.revision}; propose the change again as revision ${next}`);
+    // The reason is attributed text beside the actor; ratification is outside the profile digest, so it changes no pin.
+    const revision: ProfileRevision = { profileId: preview.proposal.profileId, revision: preview.proposal.revision, payloadContract: structuredClone(preview.proposal.payloadContract), digest: preview.subjectDigest, ratification: { ratifiedAt: input.ratifiedAt ?? new Date().toISOString(), actorId: input.ratifiedBy.actorId, actorKind: 'human', ...(input.reason !== undefined ? { reason: input.reason } : {}) } };
+    const policies = localReleasePolicies(exactPin(revision));
+    workspace.profiles.push(revision);
+    workspace.releaseAuthorityPolicies.push(...policies);
+    return { profile: revision, releaseAuthorityPolicies: policies };
+  });
 }
 export async function createArtifactVersion(input: { artifactId: string; artifactVersion: number; profileId: string; profileRevision?: number; payload: JsonValue; authoredBy: Actor }, root?: string) {
+  return updateWorkspace(root, workspace => addVersion(workspace, input));
+}
+function addVersion(workspace: CmsWorkspace, input: Parameters<typeof createArtifactVersion>[0]) {
   if (!input.artifactId) throw new Error('artifactId must be non-empty'); if (!Number.isSafeInteger(input.artifactVersion) || input.artifactVersion <= 0) throw new Error('artifactVersion must be a positive integer'); validActor(input.authoredBy, 'authoredBy');
-  const workspace = await loadCmsWorkspace(root);
   if (workspace.artifacts.some((item) => item.artifactId === input.artifactId && item.artifactVersion === input.artifactVersion)) throw new Error(`artifact version already exists: ${input.artifactId} v${input.artifactVersion}`);
   const profile = findProfile(workspace, input.profileId, input.profileRevision); validatePayload(input.payload, profile.payloadContract);
   const artifact = { artifactId: input.artifactId, artifactVersion: input.artifactVersion, payload: structuredClone(input.payload), profile: exactPin(profile), authoredBy: input.authoredBy };
-  await writeWorkspace({ ...workspace, artifacts: [...workspace.artifacts, artifact] }, root); return artifact;
+  workspace.artifacts.push(artifact);
+  return artifact;
 }
 export async function previewAuthorization(artifactId: string, artifactVersion: number, root?: string) {
-  const workspace = await loadCmsWorkspace(root); const artifact = workspace.artifacts.find((item) => item.artifactId === artifactId && item.artifactVersion === artifactVersion);
-  if (!artifact) throw new Error(`artifact version not found: ${artifactId} v${artifactVersion}`); const digest = payloadDigest(artifact.payload);
+  return authorizationPreview(await loadCmsWorkspace(root), artifactId, artifactVersion);
+}
+function authorizationPreview(workspace: CmsWorkspace, artifactId: string, artifactVersion: number) {
+  const artifact = findArtifact(workspace, artifactId, artifactVersion);
+  const digest = payloadDigest(artifact.payload);
   const subject = { artifactId, artifactVersion, payloadDigest: digest, profile: artifact.profile }; const subjectDigest = authorizationSubjectDigest(subject);
   return { ...subject, payload: artifact.payload, authorizationSubjectDigest: subjectDigest, confirmation: `AUTHORIZE ${artifactId} v${artifactVersion} ${subjectDigest}` };
 }
@@ -143,15 +147,21 @@ function bindingRejections(workspace: CmsWorkspace, subject: AuthorizationSubjec
   return stored;
 }
 export async function previewReleaseApproval(artifactId: string, artifactVersion: number, root?: string) {
-  const workspace = await loadCmsWorkspace(root); const artifact = workspace.artifacts.find((item) => item.artifactId === artifactId && item.artifactVersion === artifactVersion);
-  if (!artifact) throw new Error(`artifact version not found: ${artifactId} v${artifactVersion}`); const digest = payloadDigest(artifact.payload);
+  return approvalPreview(await loadCmsWorkspace(root), artifactId, artifactVersion);
+}
+function approvalPreview(workspace: CmsWorkspace, artifactId: string, artifactVersion: number) {
+  const artifact = findArtifact(workspace, artifactId, artifactVersion);
+  const digest = payloadDigest(artifact.payload);
   const subject = { artifactId, artifactVersion, payloadDigest: digest, profile: artifact.profile }; const subjectDigest = authorizationSubjectDigest(subject);
   // The confirmation names the action so an approval confirmation cannot be replayed as a publish confirmation.
   return { ...subject, payload: artifact.payload, authorizationSubjectDigest: subjectDigest, releaseApprovalAuthorities: structuredClone(approvalAuthorities(workspace, artifact.profile.profileId)), confirmation: `APPROVE ${artifactId} v${artifactVersion} ${subjectDigest}` };
 }
 export async function approveRelease(input: { artifactId: string; artifactVersion: number; approvedBy: Actor; confirmation: string; approvedAt?: string; reason?: string }, root?: string): Promise<ReleaseApproval> {
-  validActor(input.approvedBy, 'approvedBy'); if (input.reason !== undefined) validateReason(input.reason, 'approval reason'); const preview = await previewReleaseApproval(input.artifactId, input.artifactVersion, root);
-  if (input.confirmation !== preview.confirmation) throw new Error('approval confirmation does not exactly match preview'); const workspace = await loadCmsWorkspace(root);
+  return updateWorkspace(root, workspace => recordApproval(workspace, input));
+}
+function recordApproval(workspace: CmsWorkspace, input: Parameters<typeof approveRelease>[0]) {
+  validActor(input.approvedBy, 'approvedBy'); if (input.reason !== undefined) validateReason(input.reason, 'approval reason'); const preview = approvalPreview(workspace, input.artifactId, input.artifactVersion);
+  if (input.confirmation !== preview.confirmation) throw new Error('approval confirmation does not exactly match preview');
   const artifact = workspace.artifacts.find((item) => item.artifactId === input.artifactId && item.artifactVersion === input.artifactVersion)!;
   if (!approvalAuthority(workspace, artifact.profile.profileId, input.approvedBy)) throw new Error(`actor is not configured to approve release for ${artifact.profile.profileId}`);
   // Local policy: an approval records a decision made before release. Once the version is released, a new approval would read as evidence that never gated publication.
@@ -160,30 +170,38 @@ export async function approveRelease(input: { artifactId: string; artifactVersio
   if (workspace.approvals.some((item) => item.artifactId === input.artifactId && item.artifactVersion === input.artifactVersion && item.approvedBy.actorId === input.approvedBy.actorId && item.approvedBy.actorKind === input.approvedBy.actorKind)) throw new Error(`release approval already recorded by ${input.approvedBy.actorId} for ${input.artifactId} v${input.artifactVersion}`);
   const approval: ReleaseApproval = { artifactId: artifact.artifactId, artifactVersion: artifact.artifactVersion, payloadDigest: preview.payloadDigest, profile: artifact.profile, approvedAt: input.approvedAt ?? new Date().toISOString(), approvedBy: input.approvedBy, ...(input.reason !== undefined ? { reason: input.reason } : {}), authorizationSubjectDigest: preview.authorizationSubjectDigest };
   // Approving releases nothing: only the approvals collection changes.
-  await writeWorkspace({ ...workspace, approvals: [...workspace.approvals, approval] }, root); return structuredClone(approval);
+  workspace.approvals.push(approval);
+  return structuredClone(approval);
 }
 /** Record a release rejection: a configured approval authority's decision that one exact version is not approved (draft, Release rejection).
  *  It binds the stored subject like an approval, and releases, withdraws, and blocks nothing: a later approval or authorization of the same
  *  version is still checked only against configured authority. Local policy requires a reason; GAP leaves it optional. */
 export async function rejectRelease(input: { artifactId: string; artifactVersion: number; rejectedBy: Actor; reason: string; rejectedAt?: string }, root?: string): Promise<ReleaseRejection> {
+  return updateWorkspace(root, workspace => recordRejection(workspace, input));
+}
+function recordRejection(workspace: CmsWorkspace, input: Parameters<typeof rejectRelease>[0]) {
   validActor(input.rejectedBy, 'rejectedBy');
   if (input.reason === undefined) throw new Error('a rejection requires a reason: say why the version was not approved'); validateReason(input.reason, 'rejection reason');
   // No confirmation string: the confirmation guards decisions that release or gate a release, and a rejection does neither. The record still binds the stored bytes.
-  const preview = await previewReleaseApproval(input.artifactId, input.artifactVersion, root); const workspace = await loadCmsWorkspace(root);
+  const preview = approvalPreview(workspace, input.artifactId, input.artifactVersion);
   const artifact = workspace.artifacts.find((item) => item.artifactId === input.artifactId && item.artifactVersion === input.artifactVersion)!;
   if (!approvalAuthority(workspace, artifact.profile.profileId, input.rejectedBy)) throw new Error(`actor is not configured to approve release for ${artifact.profile.profileId}`);
   if (workspace.releases.some((item) => item.artifactId === input.artifactId && item.artifactVersion === input.artifactVersion)) throw new Error(`release rejection refused: ${input.artifactId} v${input.artifactVersion} is already released; a rejection is not a withdrawal`);
   if (workspace.rejections.some((item) => item.artifactId === input.artifactId && item.artifactVersion === input.artifactVersion && item.rejectedBy.actorId === input.rejectedBy.actorId && item.rejectedBy.actorKind === input.rejectedBy.actorKind)) throw new Error(`release rejection already recorded by ${input.rejectedBy.actorId} for ${input.artifactId} v${input.artifactVersion}`);
   const rejection: ReleaseRejection = { artifactId: artifact.artifactId, artifactVersion: artifact.artifactVersion, payloadDigest: preview.payloadDigest, profile: artifact.profile, rejectedAt: input.rejectedAt ?? new Date().toISOString(), rejectedBy: input.rejectedBy, reason: input.reason, authorizationSubjectDigest: preview.authorizationSubjectDigest };
   // Rejecting changes no lifecycle state: only the rejections collection changes.
-  await writeWorkspace({ ...workspace, rejections: [...workspace.rejections, rejection] }, root); return structuredClone(rejection);
+  workspace.rejections.push(rejection);
+  return structuredClone(rejection);
 }
 export async function listRejections(artifactId: string, root?: string): Promise<ReleaseRejection[]> {
   return structuredClone((await loadCmsWorkspace(root)).rejections.filter((item) => item.artifactId === artifactId));
 }
 export async function authorizeAndRelease(input: { artifactId: string; artifactVersion: number; authorizedBy: Actor; confirmation: string; authorizedAt?: string; reason?: string }, root?: string): Promise<ReleaseProof> {
-  validActor(input.authorizedBy, 'authorizedBy'); if (input.reason !== undefined) validateReason(input.reason, 'authorization reason'); const preview = await previewAuthorization(input.artifactId, input.artifactVersion, root);
-  if (input.confirmation !== preview.confirmation) throw new Error('authorization confirmation does not exactly match preview'); const workspace = await loadCmsWorkspace(root);
+  return updateWorkspace(root, workspace => recordRelease(workspace, input));
+}
+function recordRelease(workspace: CmsWorkspace, input: Parameters<typeof authorizeAndRelease>[0]) {
+  validActor(input.authorizedBy, 'authorizedBy'); if (input.reason !== undefined) validateReason(input.reason, 'authorization reason'); const preview = authorizationPreview(workspace, input.artifactId, input.artifactVersion);
+  if (input.confirmation !== preview.confirmation) throw new Error('authorization confirmation does not exactly match preview');
   const artifact = workspace.artifacts.find((item) => item.artifactId === input.artifactId && item.artifactVersion === input.artifactVersion)!; const audience = payloadAudience(artifact.payload);
   if (!authorityPolicy(workspace, artifact.profile, audience, input.authorizedBy)) throw new Error(`actor is not configured to authorize release for ${artifact.profile.profileId} revision ${artifact.profile.revision} and audience ${audience}`);
   if (workspace.releases.some((item) => item.artifactId === input.artifactId)) throw new Error(`artifact ${input.artifactId} already has its one supported release; this local implementation cannot replace, supersede, or withdraw it and does not define a current release`);
@@ -194,20 +212,31 @@ export async function authorizeAndRelease(input: { artifactId: string; artifactV
   if (approvalAuthorities(workspace, artifact.profile.profileId).length > 0 && approvals.length === 0) throw new Error(`publish requires a release approval of this exact version: ${artifact.artifactId} v${artifact.artifactVersion}`);
   const release = { artifactId: artifact.artifactId, artifactVersion: artifact.artifactVersion, payload: artifact.payload, profile: artifact.profile };
   const profile = findProfile(workspace, artifact.profile.profileId, artifact.profile.revision);
-  await writeWorkspace({ ...workspace, authorizations: [...workspace.authorizations, authorization], releases: [...workspace.releases, release] }, root);
+  workspace.authorizations.push(authorization);
+  workspace.releases.push(release);
   return { profile, authorization, release, ...(approvals.length > 0 ? { approvals: structuredClone(approvals) } : {}), ...(rejections.length > 0 ? { rejections: structuredClone(rejections) } : {}) };
 }
 export async function listProfiles(root?: string): Promise<ProfilePin[]> { const workspace = await loadCmsWorkspace(root); return workspace.profiles.map((item) => exactPin(findProfile(workspace, item.profileId, item.revision))).sort((a, b) => a.profileId.localeCompare(b.profileId) || a.revision - b.revision); }
 export async function readProfileRevision(profileId: string, revision: number, root?: string) { return structuredClone(findProfile(await loadCmsWorkspace(root), profileId, revision)); }
 export async function listArtifactVersions(root?: string) { return (await loadCmsWorkspace(root)).artifacts.map(({ artifactId, artifactVersion, authoredBy, profile }) => ({ artifactId, artifactVersion, authoredBy, profile })).sort((a, b) => a.artifactId.localeCompare(b.artifactId) || a.artifactVersion - b.artifactVersion); }
-export async function readArtifactVersion(artifactId: string, artifactVersion: number, root?: string) { const matches = (await loadCmsWorkspace(root)).artifacts.filter((item) => item.artifactId === artifactId && item.artifactVersion === artifactVersion); if (matches.length !== 1) throw new Error(matches.length ? `ambiguous artifact version: ${artifactId} v${artifactVersion}` : `artifact version not found: ${artifactId} v${artifactVersion}`); return structuredClone(matches[0]!); }
+function findArtifact(workspace: CmsWorkspace, artifactId: string, artifactVersion: number) {
+  const matches = workspace.artifacts.filter(item => item.artifactId === artifactId && item.artifactVersion === artifactVersion);
+  if (matches.length !== 1) throw new Error(matches.length ? `ambiguous artifact version: ${artifactId} v${artifactVersion}` : `artifact version not found: ${artifactId} v${artifactVersion}`);
+  return matches[0]!;
+}
+export async function readArtifactVersion(artifactId: string, artifactVersion: number, root?: string) {
+  return structuredClone(findArtifact(await loadCmsWorkspace(root), artifactId, artifactVersion));
+}
 export async function listReleases(audience: Audience, root?: string) {
   const workspace = await loadCmsWorkspace(root); const summaries = [];
   for (const release of workspace.releases.filter((item) => payloadAudience(item.payload) === audience)) { const proof = await readRelease(release.artifactId, audience, root); summaries.push({ artifactId: proof.release.artifactId, artifactVersion: proof.release.artifactVersion, audience, profile: proof.release.profile }); }
   return summaries.sort((a, b) => a.artifactId.localeCompare(b.artifactId));
 }
 export async function readRelease(artifactId: string, audience: Audience, root?: string): Promise<ReleaseProof> {
-  const workspace = await loadCmsWorkspace(root); const releases = workspace.releases.filter((item) => item.artifactId === artifactId);
+  return releaseProof(await loadCmsWorkspace(root), artifactId, audience);
+}
+function releaseProof(workspace: CmsWorkspace, artifactId: string, audience: Audience) {
+  const releases = workspace.releases.filter((item) => item.artifactId === artifactId);
   if (releases.length !== 1) throw new Error(releases.length ? `ambiguous release: ${artifactId}` : `release not found: ${artifactId}`); const release = releases[0]!;
   if (payloadAudience(release.payload) !== audience) throw new Error(`release not found for audience: ${audience}`);
   const artifacts = workspace.artifacts.filter((item) => item.artifactId === release.artifactId && item.artifactVersion === release.artifactVersion); if (artifacts.length !== 1) throw new Error('release has missing or ambiguous immutable artifact'); const artifact = artifacts[0]!;
@@ -277,29 +306,31 @@ export async function renderReleasedArticle(input: {
   renderedArtifactVersion: number;
   authoredBy: Actor;
 }, root?: string) {
-  const sourceProof = await readRelease(input.sourceArtifactId, input.sourceAudience, root);
-  if (sourceProof.profile.profileId !== 'cms.article') throw new Error('local renderer accepts only released cms.article sources');
-  const sourcePayload = sourceProof.release.payload as ArticlePayload;
-  const source: GovernedDependencyPin = {
-    artifactId: sourceProof.release.artifactId,
-    artifactVersion: sourceProof.release.artifactVersion,
-    payloadDigest: sourceProof.authorization.payloadDigest,
-  };
-  const payload: RenderedArtifactPayload = {
-    audience: payloadAudience(sourcePayload),
-    source,
-    renderer: LOCAL_RENDERER,
-    mediaType: 'text/html',
-    renderedContent: renderArticleDeterministically(sourcePayload),
-  };
-  const artifact = await createArtifactVersion({
-    artifactId: input.renderedArtifactId,
-    artifactVersion: input.renderedArtifactVersion,
-    profileId: RENDERED_ARTICLE_PROFILE_ID,
-    payload,
-    authoredBy: input.authoredBy,
-  }, root);
-  return { artifact, sourceDependency: { status: 'verified' as const, pin: source } };
+  return updateWorkspace(root, workspace => {
+    const sourceProof = releaseProof(workspace, input.sourceArtifactId, input.sourceAudience);
+    if (sourceProof.profile.profileId !== 'cms.article') throw new Error('local renderer accepts only released cms.article sources');
+    const sourcePayload = sourceProof.release.payload as ArticlePayload;
+    const source: GovernedDependencyPin = {
+      artifactId: sourceProof.release.artifactId,
+      artifactVersion: sourceProof.release.artifactVersion,
+      payloadDigest: sourceProof.authorization.payloadDigest,
+    };
+    const payload: RenderedArtifactPayload = {
+      audience: payloadAudience(sourcePayload),
+      source,
+      renderer: LOCAL_RENDERER,
+      mediaType: 'text/html',
+      renderedContent: renderArticleDeterministically(sourcePayload),
+    };
+    const artifact = addVersion(workspace, {
+      artifactId: input.renderedArtifactId,
+      artifactVersion: input.renderedArtifactVersion,
+      profileId: RENDERED_ARTICLE_PROFILE_ID,
+      payload,
+      authoredBy: input.authoredBy,
+    });
+    return { artifact, sourceDependency: { status: 'verified' as const, pin: source } };
+  });
 }
 
 function exactGovernedDependencyPin(value: unknown): asserts value is GovernedDependencyPin {
@@ -418,9 +449,10 @@ export const BLOG_MODEL_CONTRACT: PayloadContract = Object.freeze({
   }, required: ['audience', 'author', 'content', 'date'],
 }) as PayloadContract;
 export async function proposeBlogModel(proposedBy: Actor, root?: string) {
-  const workspace = await loadCmsWorkspace(root);
-  const revision = Math.max(0, ...workspace.profiles.filter((profile) => profile.profileId === BLOG_PROFILE_ID).map((profile) => profile.revision)) + 1;
-  return proposeProfile({ profileId: BLOG_PROFILE_ID, revision, proposedBy, payloadContract: structuredClone(BLOG_MODEL_CONTRACT) }, root);
+  return updateWorkspace(root, workspace => {
+    const revision = Math.max(0, ...workspace.profiles.filter((profile) => profile.profileId === BLOG_PROFILE_ID).map((profile) => profile.revision)) + 1;
+    return addProposal(workspace, { profileId: BLOG_PROFILE_ID, revision, proposedBy, payloadContract: structuredClone(BLOG_MODEL_CONTRACT) });
+  });
 }
 // Existing workspaces may contain either earlier model. Preserve their ratified rules for historical
 // drafts and releases; new saves require a separately proposed and ratified revision of the current model.
@@ -441,11 +473,7 @@ function requireBlogModel(profile: ProfileRevision, action: string) {
 }
 export type SaveBlogPostInput = { artifactId: string; expectedVersion: number; author: string; date: string; audience: Audience; content: Record<string, BlogPostContent>; authoredBy: Actor };
 export async function saveBlogPost(input: SaveBlogPostInput, root?: string) {
-  await initializeWorkspace(root);
-  const lock = `${workspacePath(root)}.blog-save-lock`;
-  await mkdir(lock);
-  try {
-    const workspace = await loadCmsWorkspace(root);
+  return updateWorkspace(root, workspace => {
     const model = workspace.profiles.filter((profile) => isBlogModel(profile)).sort((a, b) => b.revision - a.revision)[0];
     if (!model) throw new Error('the blog-post content model is not ratified; propose it with propose_blog_model and ratify it before saving posts');
     const versions = workspace.artifacts.filter((artifact) => artifact.artifactId === input.artifactId);
@@ -453,23 +481,29 @@ export async function saveBlogPost(input: SaveBlogPostInput, root?: string) {
     const latest = Math.max(0, ...versions.map((artifact) => artifact.artifactVersion));
     if (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion !== latest) throw new Error('stale blog draft: read the saved versions before saving');
     const payload: BlogPostPayload = { audience: input.audience, author: input.author, content: structuredClone(input.content), date: input.date };
-    return await createArtifactVersion({ artifactId: input.artifactId, artifactVersion: latest + 1, profileId: BLOG_PROFILE_ID, profileRevision: model.revision, payload: payload as unknown as JsonValue, authoredBy: input.authoredBy }, root);
-  } finally { await rm(lock, { recursive: true }); }
+    return addVersion(workspace, { artifactId: input.artifactId, artifactVersion: latest + 1, profileId: BLOG_PROFILE_ID, profileRevision: model.revision, payload: payload as unknown as JsonValue, authoredBy: input.authoredBy });
+  });
 }
 export async function approvePost(input: Parameters<typeof approveRelease>[0], root?: string) {
-  const artifact = await readArtifactVersion(input.artifactId, input.artifactVersion, root);
-  requireBlogModel(findProfile(await loadCmsWorkspace(root), artifact.profile.profileId, artifact.profile.revision), 'Approve post');
-  return approveRelease(input, root);
+  return updateWorkspace(root, workspace => {
+    const artifact = findArtifact(workspace, input.artifactId, input.artifactVersion);
+    requireBlogModel(findProfile(workspace, artifact.profile.profileId, artifact.profile.revision), 'Approve post');
+    return recordApproval(workspace, input);
+  });
 }
 export async function rejectPost(input: Parameters<typeof rejectRelease>[0], root?: string) {
-  const artifact = await readArtifactVersion(input.artifactId, input.artifactVersion, root);
-  requireBlogModel(findProfile(await loadCmsWorkspace(root), artifact.profile.profileId, artifact.profile.revision), 'Reject post');
-  return rejectRelease(input, root);
+  return updateWorkspace(root, workspace => {
+    const artifact = findArtifact(workspace, input.artifactId, input.artifactVersion);
+    requireBlogModel(findProfile(workspace, artifact.profile.profileId, artifact.profile.revision), 'Reject post');
+    return recordRejection(workspace, input);
+  });
 }
 export async function publishPost(input: Parameters<typeof authorizeAndRelease>[0], root?: string) {
-  const artifact = await readArtifactVersion(input.artifactId, input.artifactVersion, root);
-  requireBlogModel(findProfile(await loadCmsWorkspace(root), artifact.profile.profileId, artifact.profile.revision), 'Publish post');
-  return authorizeAndRelease(input, root);
+  return updateWorkspace(root, workspace => {
+    const artifact = findArtifact(workspace, input.artifactId, input.artifactVersion);
+    requireBlogModel(findProfile(workspace, artifact.profile.profileId, artifact.profile.revision), 'Publish post');
+    return recordRelease(workspace, input);
+  });
 }
 /**
  * Consumer-side locale selection. It happens after the release proof verifies and is delivery, not a GAP
