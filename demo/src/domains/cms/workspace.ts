@@ -1,7 +1,7 @@
 import { mkdir, open, readFile, rename, rmdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { localWorkspacePath, seedPath as demoSeedPath } from '../../gap/workspace.js';
 import { setTimeout as delay } from 'node:timers/promises';
+import { localWorkspacePath, seedPath as demoSeedPath } from '../../gap/workspace.js';
 import type { Actor, CmsWorkspace, ProfilePin } from './domain.js';
 
 export const applicationId = 'cms';
@@ -39,7 +39,7 @@ function isCmsWorkspace(value: Record<string, unknown>): value is unknown & CmsW
 }
 
 async function snapshot(root?: string) {
-  let current;
+  let current: Record<string, unknown> | undefined;
   try {
     current = await readWorkspace(root);
   } catch (error) {
@@ -87,7 +87,7 @@ async function migrateWorkspace(value: Record<string, unknown>): Promise<Record<
   if (value.workspaceFormat !== 'local-reference-v1' || value.application !== 'cms') return value;
   let changed = false; const next = { ...value };
   const ensure = async (key: string) => {
-    if (next[key] === undefined) { next[key] = (await seed())[key]; changed = true; }
+    if (next[key] === undefined) { next[key] = structuredClone((await seed())[key]); changed = true; }
     else if (!Array.isArray(next[key])) throw new Error(`workspace ${key} must be an array`);
   };
   await ensure('profileProposals'); await ensure('profileRatificationAuthorities');

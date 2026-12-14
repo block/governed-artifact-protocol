@@ -3,6 +3,7 @@ import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { proposeBlogModel } from '../../src/domains/cms/cms.js';
 import { initializeWorkspace, readWorkspace, resetWorkspace, writeWorkspace } from '../../src/domains/cms/workspace.js';
 
 test('first run seeds local JSON and later runs preserve user data', async () => {
@@ -65,4 +66,19 @@ test('startup non-destructively and idempotently migrates pre-authority workspac
     await initializeWorkspace(root);
     assert.equal(await readFile(join(root, 'cms', 'workspace.json'), 'utf8'), once);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('a first write during migration leaves the seed for reset unchanged', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'gap-cms-migrate-'));
+  try {
+    await initializeWorkspace(root);
+    const { profileProposals, ...legacy } = await readWorkspace(root);
+    await writeWorkspace(legacy, root);
+    await proposeBlogModel({ actorId: 'agent:designer', actorKind: 'agent' }, root);
+    assert.notDeepEqual((await readWorkspace(root)).profileProposals, profileProposals);
+    await resetWorkspace(root);
+    assert.deepEqual((await readWorkspace(root)).profileProposals, profileProposals);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
