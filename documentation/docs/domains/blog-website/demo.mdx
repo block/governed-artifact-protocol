@@ -371,7 +371,9 @@ The `es-US` request returns the `en-US` headline and body, while `en-MX` returns
 
 Use `get_artifact_version` to retrieve a particular saved version and `list_artifact_versions` to list the available versions. The lower-level `create_artifact_version` and `authorize_and_release` tools remain available for other content models. Publish uses the same authority and confirmation checks as those lower-level tools.
 
-Overlapping saves are rejected using a `workspace.json.blog-save-lock` directory beside the workspace file. A crash can leave that lock behind; stop the application and check the workspace before removing it. Run one server process at a time.
+The CMS writes one change at a time to its workspace. If two people or AI agents try to save the same next version, the first recorded save wins. Read the latest version before retrying a refused save. Independent changes can both succeed.
+
+Run one server process at a time. If another write holds `workspace.json.cms-lock` for five seconds, the CMS reports that the workspace is busy. A crash can leave this directory behind. Stop the server and check the workspace before removing a leftover lock.
 
 ## Try the other content models
 
