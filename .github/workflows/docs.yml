@@ -1,7 +1,7 @@
 name: Documentation
 
-# Builds and checks the Docusaurus site in documentation/ on every pull
-# request, and deploys it to GitHub Pages when a change to main affects it.
+# Checks the demo, specification and site on every pull request. Deploys
+# the Docusaurus site to GitHub Pages when a change to main affects it.
 # The site is published at https://block.github.io/governed-artifact-protocol/.
 #
 # Deployment requires GitHub Pages to be enabled for the repository with
@@ -52,6 +52,15 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Check the specification and conformance evidence
+        run: pnpm check:specification
+
+      - name: Typecheck the demo
+        run: pnpm typecheck:demo
+
+      - name: Test the demo and check example records
+        run: pnpm test:demo
 
       - name: Check documentation
         run: pnpm docs:test && pnpm --dir documentation typecheck
