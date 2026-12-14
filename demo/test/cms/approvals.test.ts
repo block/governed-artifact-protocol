@@ -348,3 +348,16 @@ test('rejection is refused once the version is released, and stored rejections t
   await writeWorkspace({ ...workspace, rejections: [...workspace.rejections, unconfigured] }, root);
   await assert.rejects(() => readRelease(post, 'public', root), /stored release rejection names an actor who is not a configured approval authority/);
 }));
+
+test('overlapping reviews preserve both decisions in the published proof', () => temporaryWorkspace(async root => {
+  await drafted(root);
+  const { confirmation } = await previewReleaseApproval(post, 1, root);
+  const [approval, rejection] = await Promise.all([
+    approvePost({ artifactId: post, artifactVersion: 1, approvedBy: editor, confirmation }, root),
+    rejectPost({ artifactId: post, artifactVersion: 1, rejectedBy: reviewer, reason: 'Check the dates.' }, root),
+  ]);
+  await published(root, 1);
+  const proof = await readRelease(post, 'public', root);
+  assert.deepEqual(proof.approvals, [approval]);
+  assert.deepEqual(proof.rejections, [rejection]);
+}));

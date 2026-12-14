@@ -313,3 +313,40 @@ test('released authored content deterministically produces an independently veri
   tamperedRender.authorization.authorizationSubjectDigest = authorizationSubjectDigest(tamperedRender.authorization);
   assert.throws(() => verifyRenderedArtifact(tamperedRender, sourceProof), /deterministic local transformation/);
 }));
+
+test('overlapping creates keep exactly the acknowledged version and name the collision', () => temporaryWorkspace(async root => {
+  const results = await Promise.allSettled(['First', 'Second'].map(title => authored(root, 1, { ...payload, title })));
+  const saved = results.filter(result => result.status === 'fulfilled');
+  const refused = results.filter(result => result.status === 'rejected');
+  assert.equal(saved.length, 1);
+  assert.equal(refused.length, 1);
+  assert.match(refused[0]!.reason.message, /already exists: article:welcome v1/);
+  assert.deepEqual((await loadCmsWorkspace(root)).artifacts, [saved[0]!.value]);
+}));
+
+test('overlapping releases commit one authorization and return only one proof', () => temporaryWorkspace(async root => {
+  const { artifactId, artifactVersion } = await authored(root);
+  const { confirmation } = await previewAuthorization(artifactId, artifactVersion, root);
+  const results = await Promise.allSettled(['human:first', 'human:second'].map(actorId =>
+    authorizeAndRelease({ artifactId, artifactVersion, confirmation, authorizedBy: { actorId, actorKind: 'human' } }, root)));
+  const saved = results.filter(result => result.status === 'fulfilled');
+  const refused = results.filter(result => result.status === 'rejected');
+  assert.equal(saved.length, 1);
+  assert.equal(refused.length, 1);
+  assert.match(refused[0]!.reason.message, /article:welcome already has/);
+  const proof = saved[0]!.value;
+  const workspace = await loadCmsWorkspace(root);
+  assert.deepEqual(workspace.authorizations, [proof.authorization]);
+  assert.deepEqual(workspace.releases, [proof.release]);
+  assert.deepEqual(await readRelease(artifactId, 'public', root), proof);
+}));
+
+test('different articles keep both saves and both releases when calls overlap', () => temporaryWorkspace(async root => {
+  const articles = await Promise.all(['article:first', 'article:second'].map(artifactId =>
+    createArtifactVersion({ artifactId, artifactVersion: 1, profileId: 'cms.article', payload,
+      authoredBy: { actorId: 'agent:writer', actorKind: 'agent' } }, root)));
+  const previews = await Promise.all(articles.map(article => previewAuthorization(article.artifactId, 1, root)));
+  const proofs = await Promise.all(previews.map(({ artifactId, artifactVersion, confirmation }) =>
+    authorizeAndRelease({ artifactId, artifactVersion, confirmation, authorizedBy: { actorId: 'human:editor', actorKind: 'human' } }, root)));
+  for (const proof of proofs) assert.deepEqual(await readRelease(proof.release.artifactId, 'public', root), proof);
+}));
